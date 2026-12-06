@@ -89,3 +89,36 @@ def test_scan_reports_every_file_in_one_run(tmp_path):
     bad_b.write_text(SENSITIVE["linux path"] + "\n")
     out = _run("scan", str(bad_a), str(bad_b)).stdout
     assert f"{bad_a}:1: " in out and f"{bad_b}:1: " in out
+
+
+def _rewrite(tmp_path, text, base_dir="docs/prototypes/shop"):
+    src, dst = tmp_path / "in.md", tmp_path / "out.md"
+    src.write_text(text)
+    result = _run(
+        "rewrite-links", "--owner", "owner", "--repo", "repo", "--sha", "abc123",
+        "--base-dir", base_dir, str(src), str(dst),
+    )  # fmt: skip
+    assert result.returncode == 0
+    return dst.read_text()
+
+
+def test_image_links_point_at_the_handoff_commit(tmp_path):
+    out = _rewrite(tmp_path, "![Empty cart](cart/empty.png)\n")
+    assert out == (
+        "![Empty cart](https://github.com/owner/repo/blob/abc123/"
+        "docs/prototypes/shop/cart/empty.png?raw=true)\n"
+    )
+
+
+def test_rewrite_handles_dot_slash_and_trailing_slash_base(tmp_path):
+    out = _rewrite(tmp_path, "![A](./a.png)\n", base_dir="docs/p/")
+    assert (
+        out == "![A](https://github.com/owner/repo/blob/abc123/docs/p/a.png?raw=true)\n"
+    )
+
+
+def test_rewrite_leaves_absolute_and_non_png_links_alone(tmp_path):
+    text = (
+        "![a](https://x.io/a.png) ![b](/abs/b.png) ![c](cart/c.jpg) [d](cart/d.png)\n"
+    )
+    assert _rewrite(tmp_path, text) == text

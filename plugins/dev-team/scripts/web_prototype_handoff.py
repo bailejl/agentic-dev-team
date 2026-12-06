@@ -4,6 +4,8 @@
 Subcommands:
   scan FILE...   Exit 1 and print ``file:line: reason`` for each absolute path,
                  key shape, or image without alt text.
+  rewrite-links --owner O --repo R --sha S --base-dir D IN OUT
+                 Rewrite relative PNG image links to commit URLs.
 
 Findings never echo the matched text, so a secret does not reach the terminal.
 """
@@ -53,6 +55,29 @@ def scan_text(name: str, text: str) -> list[str]:
     return findings
 
 
+def rewrite_links(text: str, owner: str, repo: str, sha: str, base_dir: str) -> str:
+    """Point relative PNG image links at the handoff commit; alt text is unchanged."""
+    prefix = f"https://github.com/{owner}/{repo}/blob/{sha}/{base_dir.strip('/')}/"
+
+    def _sub(match: re.Match[str]) -> str:
+        target = match.group(3)
+        if "://" in target or target.startswith(("/", "#")):
+            return match.group(0)
+        if not target.lower().endswith(".png"):
+            return match.group(0)
+        relative = target.removeprefix("./")
+        return f"{match.group(1)}{prefix}{relative}?raw=true"
+
+    return _IMAGE.sub(_sub, text)
+
+
+def _cmd_rewrite(args: argparse.Namespace) -> int:
+    text = Path(args.input).read_text(encoding="utf-8")
+    out = rewrite_links(text, args.owner, args.repo, args.sha, args.base_dir)
+    Path(args.output).write_text(out, encoding="utf-8")
+    return 0
+
+
 def _cmd_scan(args: argparse.Namespace) -> int:
     findings: list[str] = []
     for name in args.files:
@@ -68,6 +93,14 @@ def main(argv: list[str] | None = None) -> int:
     scan = sub.add_parser("scan", help="scan handoff files for sensitive content")
     scan.add_argument("files", nargs="+")
     scan.set_defaults(func=_cmd_scan)
+    rew = sub.add_parser(
+        "rewrite-links", help="rewrite relative PNG links to commit URLs"
+    )
+    for flag in ("--owner", "--repo", "--sha", "--base-dir"):
+        rew.add_argument(flag, required=True)
+    rew.add_argument("input")
+    rew.add_argument("output")
+    rew.set_defaults(func=_cmd_rewrite)
     args = parser.parse_args(argv)
     return args.func(args)
 
