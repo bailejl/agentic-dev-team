@@ -63,6 +63,8 @@ Edit files directly in `plugins/dev-team/`. All plugin components (agents, skill
 
 **Profiling the gate:** `CI_LOCAL_TIMING=1` appends per-check and total wall-clock timing.
 
+**CPU use:** a local run keeps about 75% of the cores busy, less what the machine is already running. `CI_LOCAL_CPU_BUDGET=<n>` sets the number of cores it may use.
+
 **The pre-push pytest gate spans more than `plugins/dev-team/tests`.** It runs `plugins/dev-team/tests tests/repo tests/agents tests/commands tests/docs tests/knowledge tests/stack_aware tests/skills tests/scripts tests/hooks`. Editing agent/skill markdown can break repo-level content-guards outside `plugins/dev-team/tests` — always run the full dir list, plus `python3 scripts/check_md_references.py` and `python3 plugins/dev-team/hooks/lib/build_knowledge_index.py`, before pushing plugin-content changes.
 
 ### The inner loop

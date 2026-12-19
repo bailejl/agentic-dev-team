@@ -29,7 +29,12 @@
 # by reading it as text; CI's full run is the backstop for those.
 #
 # Parallelism: the independent gates run concurrently in a bounded pool capped at
-# the core count (portable across Linux + macOS, no bash-4 features). Output is
+# the core count (portable across Linux + macOS, no bash-4 features). A local
+# run caps the pool, and sizes chk_hook_units' pytest workers, from a CPU budget
+# instead: 75% of the cores less those already busy, at least 2, split between
+# chk_hook_units' pytest workers and the checks beside it
+# (scripts/ci_cpu_budget.py). CI_LOCAL_CPU_BUDGET=<n> sets the budget; CI keeps
+# every core. Output is
 # buffered per check and replayed in declared order, so the log stays readable
 # and the pass/fail summary is deterministic — same "run everything, collect all
 # failures" contract as the old serial runner, just faster.
@@ -142,6 +147,21 @@ fi
 JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
 case "$JOBS" in ''|*[!0-9]*) JOBS=2 ;; esac
 [ "$JOBS" -ge 1 ] || JOBS=2
+CORES="$JOBS"
+# A local run sizes itself from a CPU budget (#2737): 75% of the cores less
+# those busy over the last second, so the gate leaves the machine usable. The
+# helper splits it into the pool size and chk_hook_units' pytest workers.
+# CI_LOCAL_CPU_BUDGET=<n> sets the budget. A CI runner is dedicated to the
+# gate, so CI keeps every core. If the helper fails, the sizing above stands.
+CPU_BUDGET="" PYTEST_WORKERS=""
+if [ -z "${CI:-}${GITHUB_ACTIONS:-}" ]; then
+  budget_plan="$(python3 scripts/ci_cpu_budget.py)" || budget_plan=""
+  read -r plan_budget plan_pool plan_workers _ <<<"$budget_plan"
+  case "${plan_budget:-x}${plan_pool:-x}${plan_workers:-x}" in
+    *[!0-9]*) ;;
+    *) CPU_BUDGET="$plan_budget" JOBS="$plan_pool" PYTEST_WORKERS="$plan_workers" ;;
+  esac
+fi
 
 # --- timing helper (opt-in per-step timing; pure renderer, sourced) ---------
 # shellcheck source=scripts/lib/ci-timing.sh
@@ -923,10 +943,9 @@ chk_hook_units() {
   if python3 -c 'import xdist' >/dev/null 2>&1; then
     local workers="auto"
     if [ -z "$ONLY" ]; then
-      local cores
-      cores="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
-      case "$cores" in '' | *[!0-9]*) cores=4 ;; esac
-      workers=$(( cores - cores / 3 ))
+      # The CPU budget's share (#2737); in CI, or when the budget could not
+      # be computed, two thirds of the cores.
+      workers="${PYTEST_WORKERS:-$(( CORES - CORES / 3 ))}"
       [ "$workers" -ge 2 ] || workers=2
     fi
     # loadgroup is a strict superset of loadfile: ungrouped tests still get
@@ -991,6 +1010,9 @@ EOT
 # Ordered list of "label::function". Order defines both the replay order and the
 # summary order (declared order, independent of completion order).
 CHECKS=(
+  # First: the long pole starts at once, and the CPU budget's pool (#2737)
+  # leaves its pytest workers the cores it planned for them.
+  "plugin hook + script unit tests (pytest plugins/dev-team/tests)::chk_hook_units"
   "shellcheck — security-assessment helper scripts::chk_shellcheck_helpers"
   "shellcheck — test scripts::chk_shellcheck_tests"
   "security-assessment shell test suite (run-all.sh)::chk_sa_shell_suite"
@@ -1028,7 +1050,6 @@ CHECKS=(
   "ESLint template tests under ESLint 9 and 10 (node --test)::chk_eslint_templates"
   "ruff check (Python lint)::chk_ruff"
   "shipped Python 3.10 floor (compile + import + test slice on a real 3.10)::chk_python_floor"
-  "plugin hook + script unit tests (pytest plugins/dev-team/tests)::chk_hook_units"
 )
 
 # Opt-in-only checks: never run as part of the default (no --only) full gate,
@@ -1074,7 +1095,8 @@ _render_timing_if_enabled() {
 RUNDIR="$(mktemp -d)"
 trap 'rm -rf "$RUNDIR"' EXIT
 
-printf '%srunning %d checks, up to %d in parallel…%s\n' "$bold" "${#CHECKS[@]}" "$JOBS" "$reset"
+printf '%srunning %d checks, up to %d in parallel%s…%s\n' "$bold" "${#CHECKS[@]}" "$JOBS" \
+  "${CPU_BUDGET:+ (CPU budget $CPU_BUDGET of $CORES cores, $PYTEST_WORKERS pytest workers)}" "$reset"
 
 # Time the entire concurrent dispatch region for the opt-in timing summary. The
 # `time` keyword (TIMEFORMAT='%R' -> bare real seconds) is a shell builtin — no
@@ -1117,11 +1139,21 @@ for entry in "${CHECKS[@]}"; do
     echo $? >"$RUNDIR/$idx.rc" ) &
   pids+=("$!")
   idx=$((idx + 1))
-  # Throttle: once JOBS are in flight, block on the oldest before launching more.
-  if [ "${#pids[@]}" -ge "$JOBS" ]; then
-    wait "${pids[0]}" 2>/dev/null || true
-    pids=("${pids[@]:1}")
-  fi
+  # Throttle: once JOBS are in flight, launch the next check when any one of
+  # them ends. Blocking on the oldest stalled the pool behind chk_hook_units,
+  # which runs first and longest (#2737). Bash 3.2 has no `wait -n`, so poll:
+  # bash reaps an ended job, so `kill -0` fails on it.
+  while [ "${#pids[@]}" -ge "$JOBS" ]; do
+    live=()
+    for pid in "${pids[@]}"; do
+      kill -0 "$pid" 2>/dev/null && live+=("$pid")
+    done
+    if [ "${#live[@]}" -lt "${#pids[@]}" ]; then
+      pids=(${live[@]+"${live[@]}"})
+    else
+      sleep 0.2
+    fi
+  done
 done
 wait  # drain the remainder
 }; } 2>"$RUNDIR/.total.time"
