@@ -148,18 +148,20 @@ JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
 case "$JOBS" in ''|*[!0-9]*) JOBS=2 ;; esac
 [ "$JOBS" -ge 1 ] || JOBS=2
 CORES="$JOBS"
-# A local run sizes itself from a CPU budget (#2737): 75% of the cores less
-# those busy over the last second, so the gate leaves the machine usable. The
-# helper splits it into the pool size and chk_hook_units' pytest workers.
+# A local run sizes itself from a CPU budget: 75% of the cores less those busy
+# over the last second, so the gate leaves the machine usable. The helper
+# splits it into the pool size and chk_hook_units' pytest workers.
 # CI_LOCAL_CPU_BUDGET=<n> sets the budget. A CI runner is dedicated to the
-# gate, so CI keeps every core. If the helper fails, the sizing above stands.
+# gate, so CI keeps every core. A --only run keeps its own sizing: it needs no
+# budget and would only wait on the helper's one-second sample. If the helper
+# fails, the sizing above stands.
 CPU_BUDGET="" PYTEST_WORKERS=""
-if [ -z "${CI:-}${GITHUB_ACTIONS:-}" ]; then
-  budget_plan="$(python3 scripts/ci_cpu_budget.py)" || budget_plan=""
-  read -r plan_budget plan_pool plan_workers _ <<<"$budget_plan"
-  case "${plan_budget:-x}${plan_pool:-x}${plan_workers:-x}" in
+if [ -z "${CI:-}${GITHUB_ACTIONS:-}" ] && [ -z "$ONLY" ]; then
+  plan_line="$(python3 scripts/ci_cpu_budget.py)" || plan_line=""
+  read -r plan_budget plan_jobs plan_workers _ <<<"$plan_line"
+  case "${plan_budget:-x}${plan_jobs:-x}${plan_workers:-x}" in
     *[!0-9]*) ;;
-    *) CPU_BUDGET="$plan_budget" JOBS="$plan_pool" PYTEST_WORKERS="$plan_workers" ;;
+    *) CPU_BUDGET="$plan_budget" JOBS="$plan_jobs" PYTEST_WORKERS="$plan_workers" ;;
   esac
 fi
 
@@ -943,8 +945,8 @@ chk_hook_units() {
   if python3 -c 'import xdist' >/dev/null 2>&1; then
     local workers="auto"
     if [ -z "$ONLY" ]; then
-      # The CPU budget's share (#2737); in CI, or when the budget could not
-      # be computed, two thirds of the cores.
+      # The CPU budget's share; in CI, or when the budget could not be
+      # computed, two thirds of the cores.
       workers="${PYTEST_WORKERS:-$(( CORES - CORES / 3 ))}"
       [ "$workers" -ge 2 ] || workers=2
     fi
@@ -1010,8 +1012,8 @@ EOT
 # Ordered list of "label::function". Order defines both the replay order and the
 # summary order (declared order, independent of completion order).
 CHECKS=(
-  # First: the long pole starts at once, and the CPU budget's pool (#2737)
-  # leaves its pytest workers the cores it planned for them.
+  # First: the long pole starts at once, and the CPU budget's pool leaves its
+  # pytest workers the cores it planned for them.
   "plugin hook + script unit tests (pytest plugins/dev-team/tests)::chk_hook_units"
   "shellcheck — security-assessment helper scripts::chk_shellcheck_helpers"
   "shellcheck — test scripts::chk_shellcheck_tests"
@@ -1108,6 +1110,7 @@ TIMEFORMAT='%R'
 { time {
 pids=()
 idx=0
+HOOK_PID=""  # chk_hook_units' pid while it runs; sizes the pool, see the throttle
 for entry in "${CHECKS[@]}"; do
   fn="${entry##*::}"
   # --changed-only: skip suites whose watched paths saw no change. Record the
@@ -1138,12 +1141,20 @@ for entry in "${CHECKS[@]}"; do
     { time "$fn" >"$RUNDIR/$idx.out" 2>&1; } 2>"$RUNDIR/$idx.time"
     echo $? >"$RUNDIR/$idx.rc" ) &
   pids+=("$!")
+  [ "$fn" = "chk_hook_units" ] && HOOK_PID="$!"
   idx=$((idx + 1))
   # Throttle: once JOBS are in flight, launch the next check when any one of
   # them ends. Blocking on the oldest stalled the pool behind chk_hook_units,
-  # which runs first and longest (#2737). Bash 3.2 has no `wait -n`, so poll:
-  # bash reaps an ended job, so `kill -0` fails on it.
+  # which runs first and longest. Bash 3.2 has no `wait -n`, so poll: bash
+  # reaps an ended job, so `kill -0` fails on it.
   while [ "${#pids[@]}" -ge "$JOBS" ]; do
+    # The pool was sized to leave pytest's workers their cores. Once
+    # chk_hook_units has ended (or was skipped by the tree cache or
+    # --changed-only), those cores are free: the pool takes the whole budget.
+    if [ -n "$CPU_BUDGET" ] && [ "$JOBS" -lt "$CPU_BUDGET" ] \
+      && { [ -z "$HOOK_PID" ] || ! kill -0 "$HOOK_PID" 2>/dev/null; }; then
+      JOBS="$CPU_BUDGET"
+    fi
     live=()
     for pid in "${pids[@]}"; do
       kill -0 "$pid" 2>/dev/null && live+=("$pid")

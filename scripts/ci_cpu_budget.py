@@ -1,31 +1,30 @@
-"""Print how a local `ci-local.sh` run may use the CPU (issue #2737).
+"""Print how a local `ci-local.sh` run may use the CPU.
 
 A full local run used to size its pool and its pytest workers from the raw
 core count, which held a developer machine at 100% CPU until the gate ended.
 The budget is a share of the online cores less the cores the machine is
 already keeping busy, so the gate leaves the rest of the machine usable:
 
-    budget = max(FLOOR, floor(cores * SHARE - busy))
+    budget = max(MIN_BUDGET, floor(cores * CORE_SHARE - busy))
 
 `busy` is measured over one second: `iostat` on macOS, `/proc/stat` on
 Linux. The load average is only the fallback, because it lags a minute behind
-and on macOS it also counts threads that use no CPU: right after a gate run it
-read 19 while the CPU was 31% busy.
+and on macOS it also counts threads that use no CPU.
 
 The budget is then split. `chk_hook_units` gets `PYTEST_SHARE` of it as
-pytest workers; each worker keeps about `WORKER_COST` cores busy, because the
-suite's tests start git and Python child processes. The other checks share
-the cores left over, at least one at a time. Measured on a 12-core Mac: 5
-workers alone kept 58% of the CPU busy; 5 workers beside a pool of 7 checks
-kept a median of 82%.
+pytest workers; each worker keeps about `CORES_PER_WORKER` cores busy,
+because the suite's tests start git and Python child processes. The other
+checks share the cores left over, at least `MIN_OTHER_CHECKS` at a time.
+`chk_hook_units` holds one slot of the pool (`PYTEST_SLOTS`); ci-local.sh
+runs it first and gives the pool the whole budget once it ends.
 
 `CI_LOCAL_CPU_BUDGET=<n>` replaces the computed budget. A value that is not a
 positive integer is reported on stderr and ignored.
 
 Usage: python3 scripts/ci_cpu_budget.py
-Prints three integers: the budget, the pool size (pytest's check plus the
-checks beside it), and the pytest worker count. The gate falls back to its own
-sizing when this script fails.
+Prints three integers: the budget, the pool size while pytest runs (its check
+plus the checks beside it), and the pytest worker count. The gate falls back
+to its own sizing when this script fails.
 """
 
 from __future__ import annotations
@@ -41,58 +40,71 @@ from pathlib import Path
 from typing import NamedTuple
 
 #: The share of the online cores the gate may keep busy.
-SHARE = 0.75
+CORE_SHARE = 0.75
 
 #: The smallest budget: below it the pool and pytest stop running in parallel.
-FLOOR = 2
+MIN_BUDGET = 2
 
 #: The share of the budget that goes to pytest workers.
 PYTEST_SHARE = Fraction(3, 5)
 
 #: The cores one pytest worker keeps busy, its child processes included.
-WORKER_COST = Fraction(7, 5)
+CORES_PER_WORKER = Fraction(7, 5)
+
+#: The pool slots chk_hook_units holds: the first entry of CHECKS in ci-local.sh.
+PYTEST_SLOTS = 1
+
+#: The fewest other checks that run beside pytest.
+MIN_OTHER_CHECKS = 1
 
 OVERRIDE_VAR = "CI_LOCAL_CPU_BUDGET"
 
 #: How long the CPU is watched before the budget is set.
-SAMPLE_S = 1.0
+SAMPLE_SECONDS = 1
+
+#: How much longer than the sample `iostat` may take before it is abandoned.
+IOSTAT_GRACE_SECONDS = 5
 
 PROC_STAT = Path("/proc/stat")
 
-#: The `/proc/stat` cpu fields that count as not busy: idle and iowait.
-_IDLE_FIELDS = (3, 4)
+#: The indexes of the `/proc/stat` cpu fields that count as not busy: idle
+#: and iowait.
+_IDLE_FIELD_INDEXES = (3, 4)
 
-#: The `/proc/stat` cpu fields that make up the total, user through steal.
+#: How many `/proc/stat` cpu fields make up the total: user through steal.
 #: guest and guest_nice follow them, already counted inside user and nice.
-_TOTAL_FIELDS = 8
-
-
-def budget(cores: int, busy: float) -> int:
-    """The cores the gate may use on a machine of `cores` cores with `busy`
-    cores already in use."""
-    return max(FLOOR, math.floor(cores * SHARE - busy))
+_TOTAL_FIELD_COUNT = 8
 
 
 class Plan(NamedTuple):
     budget: int
-    pool: int
-    workers: int
+    jobs: int
+    pytest_workers: int
 
 
-def plan(budget_cores: int) -> Plan:
+def compute_budget(cores: int, busy: float) -> int:
+    """The cores the gate may use on a machine of `cores` cores with `busy`
+    cores already in use."""
+    return max(MIN_BUDGET, math.floor(cores * CORE_SHARE - busy))
+
+
+def split_budget(budget_cores: int) -> Plan:
     """Split `budget_cores` between pytest's workers and the checks beside it."""
-    workers = max(FLOOR, math.floor(budget_cores * PYTEST_SHARE))
-    beside = max(1, budget_cores - math.ceil(workers * WORKER_COST))
-    return Plan(budget_cores, beside + 1, workers)
+    pytest_workers = max(MIN_BUDGET, math.floor(budget_cores * PYTEST_SHARE))
+    other_checks = max(
+        MIN_OTHER_CHECKS,
+        budget_cores - math.ceil(pytest_workers * CORES_PER_WORKER),
+    )
+    return Plan(budget_cores, other_checks + PYTEST_SLOTS, pytest_workers)
 
 
-def override(env: Mapping[str, str]) -> int | None:
+def read_override(env: Mapping[str, str]) -> int | None:
     """The budget `CI_LOCAL_CPU_BUDGET` sets, or None when it is unset or
     not a positive integer."""
     raw = env.get(OVERRIDE_VAR, "").strip()
     if not raw:
         return None
-    if raw.isdigit() and int(raw) > 0:
+    if raw.isascii() and raw.isdigit() and int(raw) > 0:
         return int(raw)
     print(
         f"ci_cpu_budget: ignoring {OVERRIDE_VAR}={raw!r}; it must be a positive integer",
@@ -104,12 +116,12 @@ def override(env: Mapping[str, str]) -> int | None:
 def idle_share_from_iostat(output: str) -> float | None:
     """The idle share of the last sample in `iostat -n 0 -c 2` output, or
     None when the output has no `id` column."""
-    lines = [line.split() for line in output.splitlines() if line.strip()]
-    header = next((row for row in lines if "id" in row), None)
-    if header is None or len(lines[-1]) != len(header):
+    rows = [line.split() for line in output.splitlines() if line.strip()]
+    header = next((row for row in rows if "id" in row), None)
+    if header is None or len(rows[-1]) != len(header):
         return None
     try:
-        return float(lines[-1][header.index("id")]) / 100
+        return float(rows[-1][header.index("id")]) / 100
     except ValueError:
         return None
 
@@ -117,13 +129,19 @@ def idle_share_from_iostat(output: str) -> float | None:
 def idle_share_from_proc_stat(before: str, after: str) -> float | None:
     """The idle share between two reads of `/proc/stat`, or None when either
     read has no aggregate cpu line or no time passed between them."""
-    first, second = _cpu_ticks(before), _cpu_ticks(after)
-    if first is None or second is None:
+    ticks_before, ticks_after = _cpu_ticks(before), _cpu_ticks(after)
+    if ticks_before is None or ticks_after is None:
         return None
-    total = sum(second[:_TOTAL_FIELDS]) - sum(first[:_TOTAL_FIELDS])
+    total = sum(ticks_after[:_TOTAL_FIELD_COUNT]) - sum(
+        ticks_before[:_TOTAL_FIELD_COUNT]
+    )
     if total <= 0:
         return None
-    idle = sum(second[i] - first[i] for i in _IDLE_FIELDS if i < len(first))
+    idle = sum(
+        ticks_after[i] - ticks_before[i]
+        for i in _IDLE_FIELD_INDEXES
+        if i < len(ticks_before)
+    )
     return idle / total
 
 
@@ -138,20 +156,32 @@ def _cpu_ticks(stat: str) -> list[int] | None:
     return None
 
 
+def busy_cores(
+    cores: int, idle_share: float | None, load_average: float | None
+) -> float:
+    """The cores in use: from the measured idle share when there is one,
+    else the 1-minute load average, else 0."""
+    if idle_share is not None:
+        return cores * (1 - idle_share)
+    if load_average is not None:
+        return load_average
+    return 0.0
+
+
 def _measured_idle_share() -> float | None:
     if PROC_STAT.exists():
         try:
             before = PROC_STAT.read_text()
-            time.sleep(SAMPLE_S)
+            time.sleep(SAMPLE_SECONDS)
             return idle_share_from_proc_stat(before, PROC_STAT.read_text())
         except OSError:
             return None
     try:
         sample = subprocess.run(
-            ["iostat", "-n", "0", "-c", "2", "-w", str(int(SAMPLE_S))],
+            ["iostat", "-n", "0", "-c", "2", "-w", str(SAMPLE_SECONDS)],
             capture_output=True,
             text=True,
-            timeout=SAMPLE_S + 5,
+            timeout=SAMPLE_SECONDS + IOSTAT_GRACE_SECONDS,
             check=True,
         )
     except (OSError, subprocess.SubprocessError):
@@ -159,24 +189,20 @@ def _measured_idle_share() -> float | None:
     return idle_share_from_iostat(sample.stdout)
 
 
-def busy_cores(cores: int) -> float:
-    """The cores in use now: measured when the platform allows, else the
-    1-minute load average, else 0."""
-    idle = _measured_idle_share()
-    if idle is not None:
-        return cores * (1 - idle)
+def _load_average() -> float | None:
     try:
         return os.getloadavg()[0]
     except OSError:
-        return 0.0
+        return None
 
 
 def main() -> int:
-    chosen = override(os.environ)
-    if chosen is None:
-        cores = os.cpu_count() or FLOOR
-        chosen = budget(cores, busy_cores(cores))
-    print(*plan(chosen))
+    budget_cores = read_override(os.environ)
+    if budget_cores is None:
+        cores = os.cpu_count() or MIN_BUDGET
+        busy = busy_cores(cores, _measured_idle_share(), _load_average())
+        budget_cores = compute_budget(cores, busy)
+    print(*split_budget(budget_cores))
     return 0
 
 

@@ -1,5 +1,5 @@
 """Tests for scripts/ci_cpu_budget.py: the CPU budget a local ci-local.sh run
-sizes its pool and pytest workers from (issue #2737)."""
+sizes its pool and pytest workers from."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import ci_cpu_budget
 SCRIPT = REPO_ROOT / "scripts" / "ci_cpu_budget.py"
 
 
-class TestBudget:
+class TestComputeBudget:
     @pytest.mark.parametrize(
         ("cores", "busy", "expected"),
         [
@@ -31,11 +31,31 @@ class TestBudget:
     def test_is_three_quarters_of_the_cores_less_the_busy_ones(
         self, cores, busy, expected
     ):
-        assert ci_cpu_budget.budget(cores, busy) == expected
+        assert ci_cpu_budget.compute_budget(cores, busy) == expected
 
     @pytest.mark.parametrize(("cores", "busy"), [(12, 30.0), (2, 0.0), (1, 0.0)])
-    def test_never_drops_below_two(self, cores, busy):
-        assert ci_cpu_budget.budget(cores, busy) == 2
+    def test_never_drops_below_the_minimum(self, cores, busy):
+        assert ci_cpu_budget.compute_budget(cores, busy) == ci_cpu_budget.MIN_BUDGET
+
+
+class TestBusyCores:
+    def test_comes_from_the_measured_idle_share(self):
+        assert ci_cpu_budget.busy_cores(12, 0.75, None) == pytest.approx(3.0)
+
+    def test_prefers_the_measured_share_over_the_load_average(self):
+        assert ci_cpu_budget.busy_cores(12, 0.75, 9.0) == pytest.approx(3.0)
+
+    def test_a_fully_idle_machine_has_no_busy_cores(self):
+        assert ci_cpu_budget.busy_cores(12, 1.0, 9.0) == 0.0
+
+    def test_a_fully_busy_machine_has_every_core_busy(self):
+        assert ci_cpu_budget.busy_cores(8, 0.0, 3.0) == 8.0
+
+    def test_falls_back_to_the_load_average_without_a_measured_share(self):
+        assert ci_cpu_budget.busy_cores(12, None, 4.5) == 4.5
+
+    def test_falls_back_to_zero_with_neither(self):
+        assert ci_cpu_budget.busy_cores(12, None, None) == 0.0
 
 
 IOSTAT = """\
@@ -90,28 +110,39 @@ class TestIdleShareFromProcStat:
         assert ci_cpu_budget.idle_share_from_proc_stat(before, after) is None
 
 
-class TestPlan:
+class TestSplitBudget:
     @pytest.mark.parametrize(
-        ("budget", "pool", "workers"),
-        [(2, 2, 2), (5, 2, 3), (7, 2, 4), (9, 3, 5), (12, 3, 7), (20, 4, 12)],
+        ("budget", "jobs", "workers"),
+        [
+            (1, 2, 2),
+            (2, 2, 2),
+            (5, 2, 3),
+            (7, 2, 4),
+            (9, 3, 5),
+            (12, 3, 7),
+            (20, 4, 12),
+        ],
     )
     def test_gives_pytest_three_fifths_and_the_rest_the_cores_left(
-        self, budget, pool, workers
+        self, budget, jobs, workers
     ):
-        assert ci_cpu_budget.plan(budget) == (budget, pool, workers)
+        assert ci_cpu_budget.split_budget(budget) == (budget, jobs, workers)
 
 
-class TestOverride:
+class TestReadOverride:
     def test_a_positive_integer_sets_the_budget(self):
-        assert ci_cpu_budget.override({"CI_LOCAL_CPU_BUDGET": " 3 "}) == 3
+        assert ci_cpu_budget.read_override({"CI_LOCAL_CPU_BUDGET": " 3 "}) == 3
 
-    def test_unset_or_blank_leaves_the_budget_computed(self):
-        assert ci_cpu_budget.override({}) is None
-        assert ci_cpu_budget.override({"CI_LOCAL_CPU_BUDGET": ""}) is None
+    def test_unset_or_blank_leaves_the_budget_computed_without_a_warning(self, capsys):
+        assert ci_cpu_budget.read_override({}) is None
+        assert ci_cpu_budget.read_override({"CI_LOCAL_CPU_BUDGET": ""}) is None
+        assert ci_cpu_budget.read_override({"CI_LOCAL_CPU_BUDGET": "  "}) is None
 
-    @pytest.mark.parametrize("raw", ["0", "-2", "1.5", "lots"])
+        assert capsys.readouterr().err == ""
+
+    @pytest.mark.parametrize("raw", ["0", "-2", "--5", "1.5", "lots", "²"])
     def test_a_value_that_is_not_a_positive_integer_is_ignored_aloud(self, raw, capsys):
-        assert ci_cpu_budget.override({"CI_LOCAL_CPU_BUDGET": raw}) is None
+        assert ci_cpu_budget.read_override({"CI_LOCAL_CPU_BUDGET": raw}) is None
         assert "must be a positive integer" in capsys.readouterr().err
 
 
@@ -123,13 +154,30 @@ class TestCommand:
             env={**clean, **env},
             capture_output=True,
             text=True,
-            check=True,
+            check=False,
         )
 
+    def _printed_plan(self, result):
+        return tuple(int(field) for field in result.stdout.split())
+
     def test_prints_the_plan_for_the_override(self):
-        assert self._run(CI_LOCAL_CPU_BUDGET="9").stdout == "9 3 5\n"
+        result = self._run(CI_LOCAL_CPU_BUDGET="9")
 
-    def test_prints_a_computed_budget_within_the_cores(self):
-        budget = int(self._run().stdout.split()[0])
+        assert result.returncode == 0
+        assert self._printed_plan(result) == tuple(ci_cpu_budget.split_budget(9))
 
-        assert ci_cpu_budget.FLOOR <= budget <= max(os.cpu_count() or 2, 2)
+    def test_prints_a_computed_budget_split_the_same_way(self):
+        result = self._run()
+        plan = self._printed_plan(result)
+
+        assert result.returncode == 0
+        assert ci_cpu_budget.MIN_BUDGET <= plan[0] <= max(os.cpu_count() or 2, 2)
+        assert plan == tuple(ci_cpu_budget.split_budget(plan[0]))
+
+    def test_an_invalid_override_warns_on_stderr_and_still_prints_a_plan(self):
+        result = self._run(CI_LOCAL_CPU_BUDGET="lots")
+        plan = self._printed_plan(result)
+
+        assert result.returncode == 0
+        assert "must be a positive integer" in result.stderr
+        assert plan == tuple(ci_cpu_budget.split_budget(plan[0]))
