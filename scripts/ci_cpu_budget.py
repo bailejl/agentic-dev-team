@@ -18,8 +18,9 @@ checks share the cores left over, at least `MIN_OTHER_CHECKS` at a time.
 `chk_hook_units` holds one slot of the pool (`PYTEST_SLOTS`); ci-local.sh
 runs it first and gives the pool the whole budget once it ends.
 
-`CI_LOCAL_CPU_BUDGET=<n>` replaces the computed budget. A value that is not a
-positive integer is reported on stderr and ignored.
+`CI_LOCAL_CPU_BUDGET=<n>` replaces the computed budget, raised to
+`MIN_BUDGET` when smaller. A value that is not a positive integer is reported
+on stderr and ignored.
 
 Usage: python3 scripts/ci_cpu_budget.py
 Prints three integers: the budget, the pool size while pytest runs (its check
@@ -44,6 +45,9 @@ CORE_SHARE = 0.75
 
 #: The smallest budget: below it the pool and pytest stop running in parallel.
 MIN_BUDGET = 2
+
+#: The core count assumed when the OS does not report one.
+FALLBACK_CORES = 2
 
 #: The share of the budget that goes to pytest workers.
 PYTEST_SHARE = Fraction(3, 5)
@@ -72,7 +76,8 @@ PROC_STAT = Path("/proc/stat")
 _IDLE_FIELD_INDEXES = (3, 4)
 
 #: How many `/proc/stat` cpu fields make up the total: user through steal.
-#: guest and guest_nice follow them, already counted inside user and nice.
+#: guest and guest_nice follow them, already counted inside user and nice
+#: (proc(5)).
 _TOTAL_FIELD_COUNT = 8
 
 
@@ -140,7 +145,7 @@ def idle_share_from_proc_stat(before: str, after: str) -> float | None:
     idle = sum(
         ticks_after[i] - ticks_before[i]
         for i in _IDLE_FIELD_INDEXES
-        if i < len(ticks_before)
+        if i < min(len(ticks_before), len(ticks_after))
     )
     return idle / total
 
@@ -168,14 +173,16 @@ def busy_cores(
     return 0.0
 
 
-def _measured_idle_share() -> float | None:
-    if PROC_STAT.exists():
-        try:
-            before = PROC_STAT.read_text()
-            time.sleep(SAMPLE_SECONDS)
-            return idle_share_from_proc_stat(before, PROC_STAT.read_text())
-        except OSError:
-            return None
+def _proc_stat_idle_share() -> float | None:
+    try:
+        before = PROC_STAT.read_text()
+        time.sleep(SAMPLE_SECONDS)
+        return idle_share_from_proc_stat(before, PROC_STAT.read_text())
+    except OSError:
+        return None
+
+
+def _iostat_idle_share() -> float | None:
     try:
         sample = subprocess.run(
             ["iostat", "-n", "0", "-c", "2", "-w", str(SAMPLE_SECONDS)],
@@ -196,12 +203,21 @@ def _load_average() -> float | None:
         return None
 
 
+def _measured_idle_share() -> float | None:
+    """The idle share over `SAMPLE_SECONDS`, or None when it cannot be read."""
+    if PROC_STAT.exists():
+        return _proc_stat_idle_share()
+    return _iostat_idle_share()
+
+
 def main() -> int:
-    budget_cores = read_override(os.environ)
-    if budget_cores is None:
-        cores = os.cpu_count() or MIN_BUDGET
+    override = read_override(os.environ)
+    if override is None:
+        cores = os.cpu_count() or FALLBACK_CORES
         busy = busy_cores(cores, _measured_idle_share(), _load_average())
         budget_cores = compute_budget(cores, busy)
+    else:
+        budget_cores = max(MIN_BUDGET, override)
     print(*split_budget(budget_cores))
     return 0
 

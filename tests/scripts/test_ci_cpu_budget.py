@@ -3,6 +3,7 @@ sizes its pool and pytest workers from."""
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import sys
@@ -97,6 +98,17 @@ class TestIdleShareFromProcStat:
             80 / 140
         )
 
+    def test_a_kernel_without_iowait_counts_the_idle_field_alone(self):
+        # four fields: user nice system idle, no iowait
+        assert ci_cpu_budget.idle_share_from_proc_stat(
+            "cpu  1 1 1 1\n", "cpu  2 2 2 2\n"
+        ) == pytest.approx(1 / 4)
+
+    def test_a_shorter_second_read_does_not_raise(self):
+        assert ci_cpu_budget.idle_share_from_proc_stat(
+            "cpu  1 1 1 1 1\n", "cpu  2 2 2 2\n"
+        ) == pytest.approx(1 / 3)
+
     @pytest.mark.parametrize(
         ("before", "after"),
         [
@@ -133,11 +145,15 @@ class TestReadOverride:
     def test_a_positive_integer_sets_the_budget(self):
         assert ci_cpu_budget.read_override({"CI_LOCAL_CPU_BUDGET": " 3 "}) == 3
 
-    def test_unset_or_blank_leaves_the_budget_computed_without_a_warning(self, capsys):
-        assert ci_cpu_budget.read_override({}) is None
-        assert ci_cpu_budget.read_override({"CI_LOCAL_CPU_BUDGET": ""}) is None
-        assert ci_cpu_budget.read_override({"CI_LOCAL_CPU_BUDGET": "  "}) is None
-
+    @pytest.mark.parametrize(
+        "env",
+        [{}, {"CI_LOCAL_CPU_BUDGET": ""}, {"CI_LOCAL_CPU_BUDGET": "  "}],
+        ids=["unset", "empty", "blank"],
+    )
+    def test_unset_or_blank_leaves_the_budget_computed_without_a_warning(
+        self, env, capsys
+    ):
+        assert ci_cpu_budget.read_override(env) is None
         assert capsys.readouterr().err == ""
 
     @pytest.mark.parametrize("raw", ["0", "-2", "--5", "1.5", "lots", "²"])
@@ -166,12 +182,24 @@ class TestCommand:
         assert result.returncode == 0
         assert self._printed_plan(result) == tuple(ci_cpu_budget.split_budget(9))
 
+    def test_an_override_below_the_minimum_is_raised_to_it(self):
+        result = self._run(CI_LOCAL_CPU_BUDGET="1")
+
+        assert result.returncode == 0
+        assert self._printed_plan(result) == tuple(
+            ci_cpu_budget.split_budget(ci_cpu_budget.MIN_BUDGET)
+        )
+
     def test_prints_a_computed_budget_split_the_same_way(self):
         result = self._run()
         plan = self._printed_plan(result)
+        cores = os.cpu_count() or ci_cpu_budget.FALLBACK_CORES
+        ceiling = max(
+            ci_cpu_budget.MIN_BUDGET, math.floor(cores * ci_cpu_budget.CORE_SHARE)
+        )
 
         assert result.returncode == 0
-        assert ci_cpu_budget.MIN_BUDGET <= plan[0] <= max(os.cpu_count() or 2, 2)
+        assert ci_cpu_budget.MIN_BUDGET <= plan[0] <= ceiling
         assert plan == tuple(ci_cpu_budget.split_budget(plan[0]))
 
     def test_an_invalid_override_warns_on_stderr_and_still_prints_a_plan(self):

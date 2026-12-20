@@ -947,7 +947,13 @@ chk_hook_units() {
     if [ -z "$ONLY" ]; then
       # The CPU budget's share; in CI, or when the budget could not be
       # computed, two thirds of the cores.
-      workers="${PYTEST_WORKERS:-$(( CORES - CORES / 3 ))}"
+      workers="$PYTEST_WORKERS"
+      if [ -z "$workers" ]; then
+        local cores
+        cores="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+        case "$cores" in '' | *[!0-9]*) cores=4 ;; esac
+        workers=$(( cores - cores / 3 ))
+      fi
       [ "$workers" -ge 2 ] || workers=2
     fi
     # loadgroup is a strict superset of loadfile: ungrouped tests still get
@@ -1155,12 +1161,12 @@ for entry in "${CHECKS[@]}"; do
       && { [ -z "$HOOK_PID" ] || ! kill -0 "$HOOK_PID" 2>/dev/null; }; then
       JOBS="$CPU_BUDGET"
     fi
-    live=()
+    live_pids=()
     for pid in "${pids[@]}"; do
-      kill -0 "$pid" 2>/dev/null && live+=("$pid")
+      kill -0 "$pid" 2>/dev/null && live_pids+=("$pid")
     done
-    if [ "${#live[@]}" -lt "${#pids[@]}" ]; then
-      pids=(${live[@]+"${live[@]}"})
+    if [ "${#live_pids[@]}" -lt "${#pids[@]}" ]; then
+      pids=(${live_pids[@]+"${live_pids[@]}"})
     else
       sleep 0.2
     fi
