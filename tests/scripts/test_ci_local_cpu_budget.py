@@ -103,6 +103,7 @@ class TestBudgetBlock:
             "print('8 0 4')\n",
             "print('0 0 0')\n",
             "print('8 3 0')\n",
+            "print('0 3 4')\n",
             "import sys; sys.exit(1)\n",
             "",
         ],
@@ -113,6 +114,7 @@ class TestBudgetBlock:
             "zero-pool",
             "all-zero",
             "zero-workers",
+            "zero-budget",
             "failure",
             "silent",
         ],
@@ -164,12 +166,14 @@ class TestHookUnitsWorkers:
             ("", "12", 8),
             ("", "1", 2),
             ("1", "12", 2),
+            ("", "x", 3),
         ],
         ids=[
             "budget-share",
             "two-thirds-of-cores",
             "floor-on-few-cores",
             "floor-on-budget",
+            "garbage-cores",
         ],
     )
     def test_picks_the_workers(self, tmp_path, pytest_workers, cores, expected):
@@ -203,6 +207,9 @@ done
 
 POOL_WHILE_PYTEST = 2
 BUDGET = 6
+# A pool that waits on the oldest check (pytest) starts none beside it, so any
+# floor above zero discriminates; two leaves slack for a loaded machine.
+MIN_STARTS_BESIDE_PYTEST = 2
 
 
 class TestDispatchLoop:
@@ -238,11 +245,11 @@ class TestDispatchLoop:
         while_pytest_runs = [n for n, hook in starts if hook]
         # Several checks start beside pytest: a slot frees when any one check
         # ends, not when the oldest (pytest) does.
-        assert len(while_pytest_runs) >= 3
+        assert len(while_pytest_runs) >= MIN_STARTS_BESIDE_PYTEST
         assert max(while_pytest_runs) <= POOL_WHILE_PYTEST
         assert POOL_WHILE_PYTEST < max(n for n, _ in starts) <= BUDGET
 
-    def test_the_pool_grows_at_once_when_pytest_never_ran(self):
+    def test_the_pool_grows_to_the_budget_when_pytest_never_ran(self):
         starts = self._in_flight(with_hook=False, cpu_budget=str(BUDGET))
 
         assert POOL_WHILE_PYTEST < max(n for n, _ in starts) <= BUDGET
