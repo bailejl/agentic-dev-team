@@ -22,7 +22,17 @@ BASH = "/bin/bash" if Path("/bin/bash").exists() else "bash"
 
 
 def _between(text: str, start: str, end: str) -> str:
+    for marker in (start, end):
+        if marker not in text:
+            raise AssertionError(
+                f"marker {marker!r} is missing from scripts/ci-local.sh; "
+                "update this test's marker if the script was restructured"
+            )
     first = text.index(start)
+    if end not in text[first:]:
+        raise AssertionError(
+            f"marker {end!r} does not follow {start!r} in scripts/ci-local.sh"
+        )
     return text[first : text.index(end, first) + len(end)]
 
 
@@ -31,6 +41,7 @@ BUDGET_BLOCK = _between(SOURCE, 'CPU_BUDGET="" PYTEST_WORKERS=""\n', "\nfi\n")
 DISPATCH_LOOP = _between(
     SOURCE, "pids=()\nidx=0\nHOOK_PID=", "wait  # drain the remainder"
 )
+HOOK_UNITS_WORKERS = _between(SOURCE, "_hook_units_workers() {\n", "\n}\n")
 
 
 def _env(**extra: str) -> dict[str, str]:
@@ -38,17 +49,24 @@ def _env(**extra: str) -> dict[str, str]:
     return {**clean, **extra}
 
 
+def _first_check_entry() -> str:
+    """The first entry of the script's `CHECKS=( ... )` array.
+
+    The one place that knows the array's layout, so a format change breaks here.
+    """
+    after = SOURCE.split("\nCHECKS=(\n", 1)[1]
+    entries = [
+        line.strip()
+        for line in after.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    return entries[0]
+
+
 class TestChecksOrder:
     def test_the_pytest_check_is_first(self):
         """ci_cpu_budget.PYTEST_SLOTS and the pool's growth both rely on it."""
-        after = SOURCE.split("\nCHECKS=(\n", 1)[1]
-        entries = [
-            line.strip()
-            for line in after.splitlines()
-            if line.strip() and not line.strip().startswith("#")
-        ]
-
-        assert entries[0].endswith('::chk_hook_units"')
+        assert _first_check_entry().endswith('::chk_hook_units"')
 
 
 class TestBudgetBlock:
@@ -82,10 +100,22 @@ class TestBudgetBlock:
             "print('oops')\n",
             "print('8 3')\n",
             "print('8 3 x')\n",
+            "print('8 0 4')\n",
+            "print('0 0 0')\n",
+            "print('8 3 0')\n",
             "import sys; sys.exit(1)\n",
             "",
         ],
-        ids=["garbage", "missing-field", "non-numeric", "failure", "silent"],
+        ids=[
+            "garbage",
+            "missing-field",
+            "non-numeric",
+            "zero-pool",
+            "all-zero",
+            "zero-workers",
+            "failure",
+            "silent",
+        ],
     )
     def test_an_unusable_reply_keeps_the_core_count_sizing(self, tmp_path, helper):
         assert self._sizes(tmp_path, helper) == ("6||", True)
@@ -104,6 +134,48 @@ class TestBudgetBlock:
         )
 
 
+class TestHookUnitsWorkers:
+    def _workers(self, tmp_path, pytest_workers: str, cores: str) -> int:
+        """Run the shipped selection with `getconf` answering `cores`."""
+        stubs = tmp_path / "bin"
+        stubs.mkdir()
+        getconf = stubs / "getconf"
+        getconf.write_text(f"#!/bin/sh\necho {cores}\n")
+        getconf.chmod(0o755)
+        harness = tmp_path / "harness.sh"
+        harness.write_text(
+            f"PYTEST_WORKERS={shlex.quote(pytest_workers)}\n"
+            f"{HOOK_UNITS_WORKERS}\n_hook_units_workers\n"
+        )
+        result = subprocess.run(
+            [BASH, str(harness)],
+            env=_env(PATH=f"{stubs}{os.pathsep}{os.environ['PATH']}"),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        return int(result.stdout)
+
+    @pytest.mark.parametrize(
+        ("pytest_workers", "cores", "expected"),
+        [
+            ("5", "12", 5),
+            ("", "12", 8),
+            ("", "1", 2),
+            ("1", "12", 2),
+        ],
+        ids=[
+            "budget-share",
+            "two-thirds-of-cores",
+            "floor-on-few-cores",
+            "floor-on-budget",
+        ],
+    )
+    def test_picks_the_workers(self, tmp_path, pytest_workers, cores, expected):
+        assert self._workers(tmp_path, pytest_workers, cores) == expected
+
+
 DISPATCH_HARNESS = r"""
 set -u
 RUNDIR="$(mktemp -d "${TMPDIR:-/tmp}/throttle-XXXXXX")"
@@ -112,9 +184,9 @@ yellow="" reset=""
 # Each stand-in check records how many checks are in flight when it starts,
 # and whether chk_hook_units is one of them.
 _run() {
-  mkdir "$RUNDIR/live.$2"
   hook=0
   [ -d "$RUNDIR/live.hook" ] && hook=1
+  mkdir "$RUNDIR/live.$2"
   echo "$(ls -d "$RUNDIR"/live.* | wc -l | tr -d ' ') $hook" >>"$RUNDIR/seen"
   sleep "$1"
   rmdir "$RUNDIR/live.$2"
@@ -129,6 +201,10 @@ done
 """
 
 
+POOL_WHILE_PYTEST = 2
+BUDGET = 6
+
+
 class TestDispatchLoop:
     def _in_flight(self, with_hook: bool, cpu_budget: str):
         """(in-flight count, hook running) for every check start."""
@@ -140,9 +216,9 @@ class TestDispatchLoop:
                 'rm -rf "$RUNDIR"\n',
             ],
             env=_env(
-                JOBS="2",
+                JOBS=str(POOL_WHILE_PYTEST),
                 CPU_BUDGET=cpu_budget,
-                HOOK_SLEEP="1.2",
+                HOOK_SLEEP="2.4",
                 WITH_HOOK="1" if with_hook else "0",
             ),
             capture_output=True,
@@ -157,18 +233,21 @@ class TestDispatchLoop:
         ]
 
     def test_the_pool_grows_to_the_budget_once_pytest_ends(self):
-        starts = self._in_flight(with_hook=True, cpu_budget="6")
+        starts = self._in_flight(with_hook=True, cpu_budget=str(BUDGET))
 
         while_pytest_runs = [n for n, hook in starts if hook]
-        assert max(while_pytest_runs) <= 2
-        assert max(n for n, _ in starts) > 2
+        # Several checks start beside pytest: a slot frees when any one check
+        # ends, not when the oldest (pytest) does.
+        assert len(while_pytest_runs) >= 3
+        assert max(while_pytest_runs) <= POOL_WHILE_PYTEST
+        assert POOL_WHILE_PYTEST < max(n for n, _ in starts) <= BUDGET
 
     def test_the_pool_grows_at_once_when_pytest_never_ran(self):
-        starts = self._in_flight(with_hook=False, cpu_budget="6")
+        starts = self._in_flight(with_hook=False, cpu_budget=str(BUDGET))
 
-        assert max(n for n, _ in starts) > 2
+        assert POOL_WHILE_PYTEST < max(n for n, _ in starts) <= BUDGET
 
     def test_without_a_budget_the_pool_keeps_its_size(self):
         starts = self._in_flight(with_hook=True, cpu_budget="")
 
-        assert max(n for n, _ in starts) <= 2
+        assert max(n for n, _ in starts) <= POOL_WHILE_PYTEST

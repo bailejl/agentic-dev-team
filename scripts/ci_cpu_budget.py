@@ -21,6 +21,8 @@ runs it first and gives the pool the whole budget once it ends.
 `CI_LOCAL_CPU_BUDGET=<n>` replaces the computed budget, raised to
 `MIN_BUDGET` when smaller. A value that is not a positive integer is reported
 on stderr and ignored.
+CI never reads `CI_LOCAL_CPU_BUDGET`: ci-local.sh skips this script when `CI` or
+`GITHUB_ACTIONS` is set.
 
 Usage: python3 scripts/ci_cpu_budget.py
 Prints three integers: the budget, the pool size while pytest runs (its check

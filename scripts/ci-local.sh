@@ -161,7 +161,13 @@ if [ -z "${CI:-}${GITHUB_ACTIONS:-}" ] && [ -z "$ONLY" ]; then
   read -r plan_budget plan_jobs plan_workers _ <<<"$plan_line"
   case "${plan_budget:-x}${plan_jobs:-x}${plan_workers:-x}" in
     *[!0-9]*) ;;
-    *) CPU_BUDGET="$plan_budget" JOBS="$plan_jobs" PYTEST_WORKERS="$plan_workers" ;;
+    *)
+      # Digits alone are not enough: a zero pool size would hang the dispatch
+      # loop, and a zero budget or worker count is not a plan.
+      if [ "$plan_budget" -ge 1 ] && [ "$plan_jobs" -ge 1 ] && [ "$plan_workers" -ge 1 ]; then
+        CPU_BUDGET="$plan_budget" JOBS="$plan_jobs" PYTEST_WORKERS="$plan_workers"
+      fi
+      ;;
   esac
 fi
 
@@ -871,6 +877,20 @@ chk_eslint_templates() {
 # `ruff format --check` runs here too, so formatter drift fails the same gate
 # as a lint finding.
 chk_ruff() { python3 -m ruff check . && python3 -m ruff format --check .; }
+# Pytest worker count for chk_hook_units in a full run: the CPU budget's share;
+# in CI, or when the budget could not be computed, two thirds of the cores.
+# Never fewer than two.
+_hook_units_workers() {
+  local workers="$PYTEST_WORKERS"
+  if [ -z "$workers" ]; then
+    local cores
+    cores="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+    case "$cores" in '' | *[!0-9]*) cores=4 ;; esac
+    workers=$(( cores - cores / 3 ))
+  fi
+  [ "$workers" -ge 2 ] || workers=2
+  printf '%s\n' "$workers"
+}
 # plugins/dev-team/tests/hooks/parity/ (the .sh↔.py parity harness) was retired
 # in #618 (epic #572) once every shipped hook + script became Python-only. The
 # going-forward coverage lives in plugins/dev-team/tests/hooks/test_*.py and
@@ -944,18 +964,7 @@ chk_hook_units() {
   parallel=()
   if python3 -c 'import xdist' >/dev/null 2>&1; then
     local workers="auto"
-    if [ -z "$ONLY" ]; then
-      # The CPU budget's share; in CI, or when the budget could not be
-      # computed, two thirds of the cores.
-      workers="$PYTEST_WORKERS"
-      if [ -z "$workers" ]; then
-        local cores
-        cores="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
-        case "$cores" in '' | *[!0-9]*) cores=4 ;; esac
-        workers=$(( cores - cores / 3 ))
-      fi
-      [ "$workers" -ge 2 ] || workers=2
-    fi
+    [ -z "$ONLY" ] && workers="$(_hook_units_workers)"
     # loadgroup is a strict superset of loadfile: ungrouped tests still get
     # file-level grouping, but tests carrying an explicit xdist_group mark
     # (e.g. "careful-state-shared-file", test-improve issue-1354 Story 6)
@@ -1103,7 +1112,7 @@ _render_timing_if_enabled() {
 RUNDIR="$(mktemp -d)"
 trap 'rm -rf "$RUNDIR"' EXIT
 
-printf '%srunning %d checks, up to %d in parallel%s…%s\n' "$bold" "${#CHECKS[@]}" "$JOBS" \
+printf '%srunning %d checks, up to %d in parallel%s…%s\n' "$bold" "${#CHECKS[@]}" "${CPU_BUDGET:-$JOBS}" \
   "${CPU_BUDGET:+ (CPU budget $CPU_BUDGET of $CORES cores, $PYTEST_WORKERS pytest workers)}" "$reset"
 
 # Time the entire concurrent dispatch region for the opt-in timing summary. The
